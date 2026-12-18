@@ -1,0 +1,14 @@
+[package]
+name = "diskette-platform"
+description = "macOS integration for Diskette: Trash with Put Back, Full Disk Access check"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+diskette-actions = { path = "../actions" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2.workspace = true
+objc2-foundation.workspace = true

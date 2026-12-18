@@ -1,0 +1,10 @@
+[package]
+name = "diskette-owners"
+description = "Attributes scanned space to apps and tools, and probes Docker, simulators and snapshots"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+diskette-core = { path = "../core" }

@@ -1,0 +1,5 @@
+# GPUI tracks the latest stable Rust (tested with 1.100).
+[toolchain]
+channel = "stable"
+profile = "minimal"
+components = ["rustfmt", "clippy"]

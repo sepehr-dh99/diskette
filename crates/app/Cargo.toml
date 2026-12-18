@@ -1,0 +1,19 @@
+[package]
+name = "diskette-app"
+description = "Diskette: see what is really filling your Mac's disk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "diskette-app"
+path = "src/main.rs"
+
+[dependencies]
+diskette-core = { path = "../core" }
+diskette-owners = { path = "../owners" }
+diskette-actions = { path = "../actions" }
+diskette-platform = { path = "../platform" }
+gpui.workspace = true
+gpui_platform.workspace = true

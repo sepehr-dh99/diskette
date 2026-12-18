@@ -1,0 +1,11 @@
+[package]
+name = "diskette-core"
+description = "Parallel disk scanner and size accounting for Diskette"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# No dependencies on purpose: the scanner talks to the OS through std and a few
+# raw macOS syscalls, so it builds and tests anywhere.
+[dependencies]
