@@ -1,6 +1,13 @@
 # Diskette
 
+[![CI](https://github.com/sepehr-dh99/diskette/actions/workflows/ci.yml/badge.svg)](https://github.com/sepehr-dh99/diskette/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/sepehr-dh99/diskette)](https://github.com/sepehr-dh99/diskette/releases/latest)
+
 A small, fast, retro-looking macOS app that shows what is really filling your disk.
+
+**Download:** grab the zip from the [latest release](https://github.com/sepehr-dh99/diskette/releases/latest),
+move `Diskette.app` to Applications, right-click it and choose **Open** the first time (the build
+isn't notarized yet), then grant Full Disk Access when it asks.
 
 macOS Storage settings shows "Docker 2 GB" while Docker's VM disk holds 10 GB of
 images and volumes. Diskette counts every allocated byte once, assigns it to the
@@ -49,6 +56,17 @@ cargo test --workspace --exclude diskette-app
 ./scripts/fixtures/check.sh   # fixture trees vs known answers (sparse, hard links, clones, locks)
 ```
 
+## Releasing
+
+Bump `version` in `Cargo.toml`, add notes in `docs/releases/vX.Y.Z.md`, then push a matching tag:
+
+```sh
+git tag v0.2.0 && git push origin v0.2.0
+```
+
+The Release workflow tests, builds and checks the app on macOS, then publishes the zip and its
+SHA-256 checksum. CI runs the same checks on every push to `main`.
+
 ## Layout
 
 | Crate | What it does |
@@ -68,6 +86,7 @@ cargo test --workspace --exclude diskette-app
 | Cmd-R / Cmd-. | Rescan / stop |
 | Cmd-T | Switch Platinum / Phosphor theme |
 | Backspace, Cmd-Up | Enclosing folder (Explorer) |
+| Double-click a row, click a block | Open a folder (Explorer) |
 | Cmd-Backspace | Move selection to Trash (with confirmation) |
 | Cmd-Shift-R | Reveal selection in Finder |
 | Esc | Close sheet |

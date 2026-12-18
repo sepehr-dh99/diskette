@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Test and build (macOS, Apple Silicon)
+    runs-on: macos-latest
+    timeout-minutes: 40
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        run: |
+          rustup show active-toolchain || rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustc --version
+          cargo --version
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Unit tests (scanner, owners, delete service)
+        run: cargo test --workspace --exclude diskette-app --locked
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked
+
+      - name: Build Diskette.app
+        run: ./scripts/build-app.sh
+
+      - name: Fixture checks (sparse, hard links, APFS clones, locked folders)
+        run: ./scripts/fixtures/check.sh
+
+      - name: Upload app
+        uses: actions/upload-artifact@v4
+        with:
+          name: Diskette-macos-arm64
+          path: dist/Diskette-*.zip
+          if-no-files-found: error
+          retention-days: 14
