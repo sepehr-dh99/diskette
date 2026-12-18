@@ -153,6 +153,46 @@ impl Tree {
         }
     }
 
+    /// Cuts a node and its subtree out of the tree (after a delete). Ids of
+    /// other nodes stay valid. Call [`Tree::finalize`] afterwards.
+    pub fn detach(&mut self, id: NodeId) {
+        if id != ROOT {
+            self.nodes[id as usize].parent = NO_PARENT;
+        }
+    }
+
+    /// Whether a node is still reachable from the root.
+    pub fn is_attached(&self, id: NodeId) -> bool {
+        let mut cur = id;
+        loop {
+            if cur == ROOT {
+                return true;
+            }
+            match self.nodes[cur as usize].parent {
+                NO_PARENT => return false,
+                p => cur = p,
+            }
+        }
+    }
+
+    /// Adds a freshly scanned subtree under `parent`, its root named `name`.
+    /// Returns the id of the grafted root. Call [`Tree::finalize`] afterwards.
+    pub fn graft(&mut self, parent: NodeId, sub: &Tree, name: &str) -> NodeId {
+        let offset = self.nodes.len() as NodeId;
+        for (i, n) in sub.nodes.iter().enumerate() {
+            let mut n = n.clone();
+            n.children.clear();
+            if i == 0 {
+                n.parent = parent;
+                n.name = name.into();
+            } else if n.parent != NO_PARENT {
+                n.parent += offset;
+            }
+            self.nodes.push(n);
+        }
+        offset
+    }
+
     /// Ids from the root down to `id`, inclusive.
     pub fn ancestry(&self, id: NodeId) -> Vec<NodeId> {
         let mut chain = vec![id];
@@ -247,6 +287,33 @@ mod tests {
         assert_eq!(t.node(ROOT).children, vec![2, 1]);
         // every folder equals its own bytes plus its children (SCAN-02)
         for n in &t.nodes {
+            let sum: u64 = n.children.iter().map(|c| t.node(*c).alloc).sum();
+            assert_eq!(n.alloc, n.own_alloc + sum);
+        }
+    }
+
+    #[test]
+    fn detach_and_graft_update_totals() {
+        let mut t = sample();
+        // remove folder a (710 bytes)
+        t.detach(1);
+        t.finalize();
+        assert_eq!(t.node(ROOT).alloc, 5 + 900);
+        assert!(!t.is_attached(3));
+        assert_eq!(t.find(Path::new("/data/a")), None);
+        // rescan b: now 50 bytes in a new subfolder
+        let mut sub = Tree::new("/data/b");
+        let mut x = Node::new("x", ROOT, NodeKind::Dir);
+        x.own_alloc = 50;
+        sub.push(x);
+        sub.finalize();
+        t.detach(2);
+        let nb = t.graft(ROOT, &sub, "b");
+        t.finalize();
+        assert_eq!(t.node(ROOT).alloc, 5 + 50);
+        assert_eq!(t.find(Path::new("/data/b/x")), Some(nb + 1));
+        assert_eq!(t.path(nb + 1), PathBuf::from("/data/b/x"));
+        for n in t.nodes.iter().filter(|n| n.parent != NO_PARENT) {
             let sum: u64 = n.children.iter().map(|c| t.node(*c).alloc).sum();
             assert_eq!(n.alloc, n.own_alloc + sum);
         }

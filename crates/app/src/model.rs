@@ -4,7 +4,8 @@ use diskette_actions::DeleteService;
 use diskette_core::format::bytes;
 use diskette_core::volume::{Reconciliation, volume_info};
 use diskette_core::{
-    Progress, ScanOptions, ScanResult, ScanStats, Tree, default_disk_root, display_path, start_scan,
+    Progress, ROOT, ScanOptions, ScanResult, ScanStats, Tree, default_disk_root, display_path,
+    scan_blocking, start_scan,
 };
 use diskette_owners::{
     ActionSpec, Attribution, DockerReport, SimDevice, SuggestInput, Suggestion, attribute,
@@ -36,6 +37,7 @@ impl Scope {
     }
 }
 
+#[derive(Clone)]
 pub struct Analysis {
     pub scope: Scope,
     pub tree: Tree,
@@ -123,6 +125,10 @@ pub struct CleanupReport {
     pub headline: String,
     pub lines: Vec<String>,
     pub had_problems: bool,
+    /// Paths now in the Trash: cut out of the tree without a rescan.
+    pub moved_paths: Vec<PathBuf>,
+    /// Whether a tool command or Empty Trash ran (their folders get re-measured).
+    pub ran_commands: bool,
 }
 
 /// Runs cleanup steps one after another on a background thread.
@@ -143,10 +149,12 @@ impl ActionJob {
                 let before = volume_info(&volume_root).map(|v| v.available);
                 let mut lines = Vec::new();
                 let mut moved = 0u64;
-                let mut moved_items = 0usize;
+                let mut moved_paths = Vec::new();
                 let mut gone = 0usize;
                 let mut commands_ok = 0usize;
+                let mut emptied: Option<u64> = None;
                 let mut problems = 0usize;
+                let mut ran_commands = false;
                 for (title, spec) in steps {
                     *cur.lock().unwrap() = title.clone();
                     match spec {
@@ -157,9 +165,12 @@ impl ActionJob {
                                 match o.result {
                                     Ok(b) => {
                                         step_bytes += b;
-                                        moved_items += 1;
+                                        moved_paths.push(o.path);
                                     }
-                                    Err(_) if o.already_gone => gone += 1,
+                                    Err(_) if o.already_gone => {
+                                        gone += 1;
+                                        moved_paths.push(o.path);
+                                    }
                                     Err(e) => failed.push(e),
                                 }
                             }
@@ -177,6 +188,7 @@ impl ActionJob {
                             }
                         }
                         ActionSpec::Command { program, args } => {
+                            ran_commands = true;
                             let o =
                                 service.run_command(&program, &args, Duration::from_secs(20 * 60));
                             if o.ok {
@@ -186,31 +198,53 @@ impl ActionJob {
                                 problems += 1;
                                 let why = if o.timed_out { "timed out" } else { "failed" };
                                 lines.push(format!("FAIL  {title}: {why}"));
-                                for l in o
-                                    .output_tail
-                                    .lines()
-                                    .rev()
-                                    .take(3)
-                                    .collect::<Vec<_>>()
-                                    .into_iter()
-                                    .rev()
-                                {
+                                let tail: Vec<&str> = o.output_tail.lines().collect();
+                                for l in &tail[tail.len().saturating_sub(3)..] {
                                     lines.push(format!("        {l}"));
+                                }
+                            }
+                        }
+                        ActionSpec::EmptyTrash => {
+                            ran_commands = true;
+                            let (freed, errors) = service.empty_trash();
+                            emptied = Some(emptied.unwrap_or(0) + freed);
+                            if errors.is_empty() {
+                                lines.push(format!("OK    Emptied the Trash  ({})", bytes(freed)));
+                            } else {
+                                problems += 1;
+                                lines.push(format!(
+                                    "FAIL  Emptied the Trash ({}), {} items could not be deleted",
+                                    bytes(freed),
+                                    errors.len()
+                                ));
+                                for e in errors.iter().take(3) {
+                                    lines.push(format!("        {e}"));
                                 }
                             }
                         }
                         ActionSpec::Reveal(_) => {}
                     }
                 }
-                let mut headline = format!(
-                    "Moved {} to the Trash ({} items)",
-                    bytes(moved),
-                    diskette_core::format::count(moved_items as u64)
-                );
-                if commands_ok > 0 {
-                    headline.push_str(&format!(" and ran {commands_ok} cleanup command(s)"));
+                let mut parts = Vec::new();
+                if moved > 0 || !moved_paths.is_empty() {
+                    parts.push(format!(
+                        "moved {} to the Trash ({} items)",
+                        bytes(moved),
+                        diskette_core::format::count(moved_paths.len().saturating_sub(gone) as u64)
+                    ));
                 }
-                headline.push('.');
+                if commands_ok > 0 {
+                    parts.push(format!("ran {commands_ok} cleanup command(s)"));
+                }
+                if let Some(e) = emptied {
+                    parts.push(format!("freed {} by emptying the Trash", bytes(e)));
+                }
+                let mut headline = if parts.is_empty() {
+                    "Nothing to do".to_string()
+                } else {
+                    parts.join(", ")
+                };
+                headline = format!("{}{}.", headline[..1].to_uppercase(), &headline[1..]);
                 if gone > 0 {
                     lines.push(format!(
                         "{gone} items were already gone, so there was nothing to do for them."
@@ -218,20 +252,102 @@ impl ActionJob {
                 }
                 if let (Some(b), Some(a)) = (before, volume_info(&volume_root).map(|v| v.available))
                 {
-                    lines.push(format!(
-                        "Free space now {} (was {}). Empty the Trash to free the {} moved there.",
-                        bytes(a),
-                        bytes(b),
-                        bytes(moved)
-                    ));
+                    let mut l = format!("Free space now {} (was {}).", bytes(a), bytes(b));
+                    if moved > 0 && emptied.is_none() {
+                        l.push_str(&format!(
+                            " Empty the Trash to free the {} moved there.",
+                            bytes(moved)
+                        ));
+                    }
+                    lines.push(l);
                 }
                 *out.lock().unwrap() = Some(CleanupReport {
                     headline,
                     lines,
                     had_problems: problems > 0,
+                    moved_paths,
+                    ran_commands,
                 });
             })
             .expect("spawn cleanup thread");
         ActionJob { current, done }
+    }
+}
+
+/// Brings an analysis up to date after a cleanup without scanning the whole
+/// disk: deleted paths are cut out of the tree, and only the folders a
+/// command or the Trash touched are measured again.
+pub struct RefreshJob {
+    pub done: Arc<Mutex<Option<Analysis>>>,
+}
+
+impl RefreshJob {
+    pub fn start(
+        mut a: Analysis,
+        removed: Vec<PathBuf>,
+        rescan: Vec<PathBuf>,
+        reprobe: bool,
+        home: PathBuf,
+    ) -> RefreshJob {
+        let done = Arc::new(Mutex::new(None));
+        let out = done.clone();
+        std::thread::Builder::new()
+            .name("diskette-refresh".into())
+            .spawn(move || {
+                for p in &removed {
+                    if let Some(id) = a.tree.find(p) {
+                        a.tree.detach(id);
+                    }
+                }
+                for p in &rescan {
+                    remeasure(&mut a.tree, p);
+                }
+                a.tree.finalize();
+                a.attribution = attribute(&mut a.tree, &display_path(&home));
+                let root = a.tree.node(ROOT);
+                a.stats.alloc = root.alloc;
+                a.stats.files = root.files;
+                if a.scope == Scope::Disk {
+                    a.recon = volume_info(&a.tree.root)
+                        .map(|v| Reconciliation::new(&v, a.stats.alloc, a.stats.clone_shared));
+                }
+                if reprobe {
+                    a.docker = probe_docker(&home);
+                    a.sims = probe_simulators(&home);
+                }
+                a.suggestions = suggestions(&SuggestInput {
+                    tree: &a.tree,
+                    attribution: &a.attribution,
+                    docker: &a.docker,
+                    sims: &a.sims,
+                    home: &home,
+                });
+                *out.lock().unwrap() = Some(a);
+            })
+            .expect("spawn refresh thread");
+        RefreshJob { done }
+    }
+}
+
+/// Scans one folder again and swaps it into the tree in place.
+fn remeasure(tree: &mut Tree, path: &std::path::Path) {
+    let existing = tree.find(path).filter(|id| *id != ROOT);
+    let (parent, name) = match existing {
+        Some(id) => (tree.parent(id), tree.node(id).name.to_string()),
+        None => (
+            path.parent().and_then(|p| tree.find(p)),
+            path.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        ),
+    };
+    let Some(parent) = parent else { return };
+    let real = tree.path(parent).join(&name);
+    if let Some(id) = existing {
+        tree.detach(id);
+    }
+    if std::fs::symlink_metadata(&real).is_ok_and(|m| m.is_dir()) {
+        let res = scan_blocking(ScanOptions::new(&real));
+        tree.graft(parent, &res.tree, &name);
     }
 }

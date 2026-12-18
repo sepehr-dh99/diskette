@@ -234,6 +234,38 @@ impl DeleteService {
             .collect()
     }
 
+    /// The user's Trash folder.
+    pub fn trash_dir(&self) -> PathBuf {
+        PathBuf::from(&self.home).join(".Trash")
+    }
+
+    /// Permanently deletes everything in the user's Trash, hidden items
+    /// included. Returns the bytes freed and any items that could not go.
+    pub fn empty_trash(&self) -> (u64, Vec<String>) {
+        let dir = self.trash_dir();
+        let mut freed = 0u64;
+        let mut errors = Vec::new();
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(e) => return (0, vec![format!("{}: {e}", display_path(&dir))]),
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let bytes = allocated_bytes(&path);
+            match remove_all(&path) {
+                Ok(()) => {
+                    freed += bytes;
+                    self.log("empty-trash", &display_path(&path), bytes, "ok");
+                }
+                Err(e) => {
+                    self.log("empty-trash", &display_path(&path), 0, &format!("failed: {e}"));
+                    errors.push(format!("{}: {e}", display_path(&path)));
+                }
+            }
+        }
+        (freed, errors)
+    }
+
     /// Runs a tool's own cleanup command with a time limit and logs it.
     pub fn run_command(
         &self,
@@ -334,6 +366,40 @@ fn run(program: &Path, args: &[String], timeout: Duration) -> CommandOutcome {
         exit_code: status.and_then(|s| s.code()),
         output_tail: tail,
         timed_out,
+    }
+}
+
+/// Deletes a file or folder for good. Read-only folders (Go's module cache
+/// makes them) are made writable first, since their files can't be removed
+/// otherwise. Symlinks are removed, never followed.
+fn remove_all(path: &Path) -> std::io::Result<()> {
+    let md = std::fs::symlink_metadata(path)?;
+    if !md.is_dir() {
+        return std::fs::remove_file(path);
+    }
+    match std::fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            make_writable(path);
+            std::fs::remove_dir_all(path)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn make_writable(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(md) = std::fs::symlink_metadata(&d) else { continue };
+        if !md.is_dir() {
+            continue;
+        }
+        let mode = md.permissions().mode();
+        let _ = std::fs::set_permissions(&d, std::fs::Permissions::from_mode(mode | 0o700));
+        if let Ok(rd) = std::fs::read_dir(&d) {
+            stack.extend(rd.flatten().map(|e| e.path()));
+        }
     }
 }
 
@@ -469,6 +535,35 @@ mod tests {
         let logged = std::fs::read_to_string(&log).unwrap();
         assert_eq!(logged.lines().count(), 1);
         assert!(logged.contains("\ttrash\t") && logged.contains("Library/Caches/app"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn empty_trash_removes_hidden_and_read_only_items() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("diskette-empty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let trash = home.join(".Trash");
+        std::fs::create_dir_all(trash.join(".ollama/models")).unwrap();
+        std::fs::write(trash.join(".ollama/models/blob"), vec![1u8; 30_000]).unwrap();
+        std::fs::create_dir_all(trash.join("gomod/pkg")).unwrap();
+        std::fs::write(trash.join("gomod/pkg/a.go"), b"package a").unwrap();
+        std::fs::set_permissions(trash.join("gomod/pkg"), std::fs::Permissions::from_mode(0o555)).unwrap();
+        std::fs::write(trash.join("note.txt"), b"x").unwrap();
+        std::os::unix::fs::symlink(home.join("Documents"), trash.join("link")).unwrap();
+        std::fs::create_dir_all(home.join("Documents")).unwrap();
+        std::fs::write(home.join("Documents/keep.txt"), b"keep").unwrap();
+
+        let s = DeleteService::new(&home, base.join("log"), Box::new(FolderTrash(base.join("bin"))));
+        let (freed, errors) = s.empty_trash();
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(freed >= 30_000);
+        assert_eq!(std::fs::read_dir(&trash).unwrap().count(), 0);
+        // the symlink went, what it pointed to did not
+        assert!(home.join("Documents/keep.txt").exists());
         let _ = std::fs::remove_dir_all(&base);
     }
 

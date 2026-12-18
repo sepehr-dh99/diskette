@@ -15,6 +15,8 @@ pub enum ActionSpec {
     Command { program: PathBuf, args: Vec<String> },
     /// Nothing to run; show it in Finder.
     Reveal(PathBuf),
+    /// Permanently delete everything in the user's Trash.
+    EmptyTrash,
 }
 
 #[derive(Clone, Debug)]
@@ -294,7 +296,21 @@ pub fn suggestions(input: &SuggestInput) -> Vec<Suggestion> {
     }
 
     // Things to look at, not to delete.
-    for key in ["downloads", "trash", "xcode-archives"] {
+    // The Trash, including hidden items Finder doesn't show.
+    let trash = id("trash");
+    if a.total(trash) >= MIN_ITEM_BYTES {
+        out.push(Suggestion {
+            title: "Empty the Trash".into(),
+            detail: "Deletes everything in the Trash for good, including hidden items Finder doesn't show. Can't be undone.".into(),
+            owner: trash,
+            risk: Risk::Review,
+            bytes: a.total(trash),
+            action: ActionSpec::EmptyTrash,
+            checked_by_default: false,
+        });
+    }
+
+    for key in ["downloads", "xcode-archives"] {
         let o = id(key);
         if a.total(o) >= 1_000_000_000
             && let Some(&it) = a.items(o).first()

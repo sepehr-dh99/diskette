@@ -1,6 +1,6 @@
 //! The Diskette window: Overview, Owners, Explorer and Cleanup screens.
 
-use crate::model::{ActionJob, Analysis, RunningScan, Scope};
+use crate::model::{ActionJob, Analysis, RefreshJob, RunningScan, Scope};
 use crate::theme::{FONT, Theme};
 use diskette_actions::DeleteService;
 use diskette_core::format::{bytes, count, duration, signed_bytes};
@@ -40,7 +40,6 @@ actions!(
 const BODY: f32 = 11.0;
 const BIG: f32 = 22.0;
 const LIST_LIMIT: usize = 250;
-const TREEMAP_LIMIT: usize = 120;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Screen {
@@ -58,6 +57,9 @@ enum Sheet {
     },
     ConfirmCleanup {
         picks: Vec<usize>,
+        bytes: u64,
+    },
+    ConfirmEmptyTrash {
         bytes: u64,
     },
     Working {
@@ -96,6 +98,10 @@ pub struct DisketteView {
     /// Waiting for the user to grant Full Disk Access before the first scan.
     awaiting_access: bool,
     ticks: u64,
+    /// Updating the analysis in place after a cleanup.
+    refresh: Option<RefreshJob>,
+    /// Treemap tile under the pointer, shown in the info bar.
+    hovered: Option<NodeId>,
 }
 
 impl Focusable for DisketteView {
@@ -241,6 +247,8 @@ impl DisketteView {
             ranks: Vec::new(),
             awaiting_access: false,
             ticks: 0,
+            refresh: None,
+            hovered: None,
         };
         if view.full_disk_access == Some(false) {
             // Ask once for Full Disk Access instead of letting macOS prompt
@@ -308,6 +316,7 @@ impl DisketteView {
 
     fn needs_poll(&self) -> bool {
         self.running.is_some()
+            || self.refresh.is_some()
             || self.awaiting_access
             || matches!(self.sheet, Some(Sheet::Working { .. }))
     }
@@ -330,7 +339,22 @@ impl DisketteView {
             match finished {
                 Some(a) => {
                     self.running = None;
+                    // Stay in the folder the user was looking at.
+                    let keep = self.analysis.as_ref().map(|old| old.tree.path(self.dir));
                     self.set_analysis(a);
+                    if let Some(id) = keep.and_then(|p| self.analysis.as_ref()?.tree.find(&p)) {
+                        self.dir = id;
+                    }
+                }
+                None => busy = true,
+            }
+        }
+        if let Some(job) = &self.refresh {
+            let finished = job.done.lock().unwrap().take();
+            match finished {
+                Some(a) => {
+                    self.refresh = None;
+                    self.apply_refresh(a);
                 }
                 None => busy = true,
             }
@@ -346,6 +370,17 @@ impl DisketteView {
             _ => None,
         };
         if let Some((title, r, mut picks)) = report {
+            // Folders that tool commands cleaned get measured again.
+            let mut rescan: Vec<PathBuf> = Vec::new();
+            if let Some(a) = self.analysis.as_ref() {
+                for &i in &picks {
+                    if let Some(s) = a.suggestions.get(i)
+                        && matches!(s.action, ActionSpec::Command { .. })
+                    {
+                        rescan.extend(a.attribution.items(s.owner).iter().map(|n| a.tree.path(*n)));
+                    }
+                }
+            }
             // Done items leave the list so they can't be run twice.
             if let Some(a) = self.analysis.as_mut() {
                 picks.sort_unstable();
@@ -368,15 +403,50 @@ impl DisketteView {
                 lines: r.lines,
                 trash: true,
             });
-            // The numbers on screen are out of date now: rescan behind the report.
-            let scope = self.scope;
-            self.start_scan(scope, cx);
+            // Update the numbers in place: cut out what was deleted and
+            // re-measure only the folders that changed, instead of a full rescan.
+            if let Some(a) = self.analysis.clone() {
+                if !r.moved_paths.is_empty() || r.ran_commands {
+                    rescan.push(self.delete.trash_dir());
+                }
+                self.refresh = Some(RefreshJob::start(
+                    a,
+                    r.moved_paths,
+                    rescan,
+                    r.ran_commands,
+                    self.home.clone(),
+                ));
+            }
+            let _ = cx;
             busy = true;
         }
         busy
     }
 
+    /// Takes an analysis updated in place, keeping the user where they were.
+    fn apply_refresh(&mut self, a: Analysis) {
+        if !a.tree.is_attached(self.dir) {
+            self.dir = ROOT;
+        }
+        if self.selected.is_some_and(|s| !a.tree.is_attached(s)) {
+            self.selected = None;
+        }
+        self.hovered = None;
+        let (dir, selected, owner) = (self.dir, self.selected, self.owner_sel);
+        self.set_analysis(a);
+        self.dir = dir;
+        self.selected = selected;
+        if owner.is_some_and(|o| {
+            self.analysis
+                .as_ref()
+                .is_some_and(|a| a.attribution.total(o) > 0)
+        }) {
+            self.owner_sel = owner;
+        }
+    }
+
     fn set_analysis(&mut self, a: Analysis) {
+        self.hovered = None;
         self.checked = a
             .suggestions
             .iter()
@@ -406,6 +476,15 @@ impl DisketteView {
         self.sheet = Some(Sheet::Working { title, job, picks });
         self.ensure_polling(cx);
         cx.notify();
+    }
+
+    fn ask_empty_trash(&mut self) {
+        let bytes = self
+            .analysis
+            .as_ref()
+            .and_then(|a| owner_id("trash").map(|o| a.attribution.total(o)))
+            .unwrap_or(0);
+        self.sheet = Some(Sheet::ConfirmEmptyTrash { bytes });
     }
 
     fn open_in_explorer(&mut self, id: NodeId) {
@@ -647,6 +726,11 @@ impl DisketteView {
             )
         } else {
             "READY".to_string()
+        };
+        let left = if self.refresh.is_some() {
+            format!("UPDATING…  ·  {left}")
+        } else {
+            left
         };
         div()
             .flex()
@@ -1229,6 +1313,27 @@ impl DisketteView {
                 .child(dim(&t, d.hint)),
         );
 
+        if Some(id) == owner_id("trash") {
+            col = col.child(
+                panel(&t)
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div().flex_1().child(dim(
+                            &t,
+                            "Finder hides items whose names start with a dot, so its Trash window can look empty while these still use space.",
+                        )),
+                    )
+                    .child(button("owner-empty-trash", "EMPTY TRASH", t, true).on_click(
+                        cx.listener(|v, _: &ClickEvent, _, cx| {
+                            v.ask_empty_trash();
+                            cx.notify();
+                        }),
+                    )),
+            );
+        }
+
         if Some(id) == owner_id("docker") {
             let dk = &a.docker;
             let mut p = panel(&t)
@@ -1353,7 +1458,7 @@ impl DisketteView {
 
     // ------------------------------------------------------------ explorer
 
-    fn explorer(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn explorer(&self, viewport: (f32, f32), cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let Some(a) = &self.analysis else {
             return self.waiting();
@@ -1401,10 +1506,15 @@ impl DisketteView {
             .flex_col()
             .h_full()
             .overflow_y_scroll();
+        let (tiles, _, _) = treemap_kids(tree, dir);
         for (i, &c) in node.children.iter().take(LIST_LIMIT).enumerate() {
             let n = tree.node(c);
             let active = self.selected == Some(c);
-            let color = owner_color(&t, &self.ranks, n.owner);
+            let color = if i < tiles.len() {
+                tile_color(&t, i)
+            } else {
+                t.owners[5]
+            };
             let mut tags = String::new();
             if n.has(flags::LOCKED) {
                 tags.push_str(" [LOCKED]");
@@ -1572,90 +1682,223 @@ impl DisketteView {
                             .h_full()
                             .child(list),
                     )
-                    .child(self.treemap(a, cx)),
+                    .child({
+                        // Pixel size of the map, from the window: used for its
+                        // aspect ratio and to decide which tiles get labels.
+                        let content_w = viewport.0 - 190.0 - 2.0 - 32.0;
+                        let map_w = (content_w * 0.54 - 12.0 - 4.0).max(100.0);
+                        let map_h =
+                            (viewport.1 - 52.0 - 26.0 - 32.0 - 20.0 - 24.0 - 64.0 - 4.0).max(100.0);
+                        self.treemap(a, map_w, map_h, cx)
+                    }),
             )
             .child(sel_bar)
             .into_any_element()
     }
 
-    fn treemap(&self, a: &Analysis, cx: &mut Context<Self>) -> AnyElement {
+    /// Squarified treemap of the current folder. Big folders show their own
+    /// largest children inside them; slivers are merged into one block.
+    fn treemap(&self, a: &Analysis, map_w: f32, map_h: f32, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let tree = &a.tree;
         let node = tree.node(self.dir);
-        let kids: Vec<NodeId> = node
-            .children
-            .iter()
-            .copied()
-            .filter(|c| tree.node(*c).alloc > 0)
-            .take(TREEMAP_LIMIT)
-            .collect();
-        let values: Vec<f64> = kids.iter().map(|c| tree.node(*c).alloc as f64).collect();
-        const W: f64 = 1.3;
-        let rects = squarify(&values, Rect::new(0.0, 0.0, W, 1.0));
+        let (kids, rest, rest_n) = treemap_kids(tree, self.dir);
+        let mut values: Vec<f64> = kids.iter().map(|c| tree.node(*c).alloc as f64).collect();
+        if rest > 0 {
+            values.push(rest as f64);
+        }
+        let aspect = (map_w / map_h).clamp(0.25, 5.0) as f64;
+        let rects = squarify(&values, Rect::new(0.0, 0.0, aspect, 1.0));
         let total = node.alloc.max(1) as f64;
         let mut map = div()
+            .id("treemap")
             .flex_1()
             .h_full()
             .relative()
             .bg(t.panel)
             .border_2()
             .border_color(t.border)
-            .overflow_hidden();
-        for (i, (&c, r)) in kids.iter().zip(rects.iter()).enumerate() {
-            let n = tree.node(c);
-            // Folders that mix several owners get a patterned tile in a cycling hue.
-            let mixed = n.owner == diskette_owners::UNATTRIBUTED;
-            let color = if mixed {
-                t.owners[i % 5]
-            } else {
-                owner_color(&t, &self.ranks, n.owner)
-            };
-            let fill: gpui::Fill = if mixed || !n.is_dir() {
-                pattern_slash(color, 2.0, 4.0).into()
-            } else {
-                color.into()
-            };
-            let big = r.w * r.h > 0.012 && r.w > 0.09 && r.h > 0.05;
-            let share = n.alloc as f64 / total;
-            map = map.child(
-                div()
-                    .id(("tm", i))
-                    .absolute()
-                    .left(relative((r.x / W) as f32))
+            .overflow_hidden()
+            .text_size(px(BODY));
+        for (i, r) in rects.iter().enumerate() {
+            let pw = (r.w / aspect) as f32 * map_w;
+            let ph = r.h as f32 * map_h;
+            let place = |d: Stateful<Div>| {
+                d.absolute()
+                    .left(relative((r.x / aspect) as f32))
                     .top(relative(r.y as f32))
-                    .w(relative((r.w / W) as f32))
+                    .w(relative((r.w / aspect) as f32))
                     .h(relative(r.h as f32))
                     .p(px(1.))
-                    .cursor_pointer()
-                    .child(
+            };
+            if i >= kids.len() {
+                // Everything too small to draw on its own.
+                map = map.child(
+                    place(div().id("tm-rest")).child(
                         div()
                             .size_full()
-                            .bg(fill)
+                            .bg(gpui::checkerboard(t.dim, 2.0))
                             .border_1()
                             .border_color(t.border)
                             .overflow_hidden()
                             .p_1()
-                            .text_color(t.on_color)
-                            .when(self.selected == Some(c), |d| {
-                                d.border_2().border_color(t.accent)
-                            })
-                            .when(big, |d| {
-                                d.child(div().whitespace_nowrap().child(n.name.to_string()))
-                                    .child(div().whitespace_nowrap().child(format!(
-                                        "{}  {:.0}%",
-                                        bytes(n.alloc),
-                                        share * 100.0
-                                    )))
+                            .text_color(t.ink)
+                            .when(pw > 60.0 && ph > 30.0, |d| {
+                                d.child(div().whitespace_nowrap().bg(t.panel).px_1().child(
+                                    format!(
+                                        "{} smaller items · {}",
+                                        count(rest_n as u64),
+                                        bytes(rest)
+                                    ),
+                                ))
                             }),
+                    ),
+                );
+                continue;
+            }
+            let c = kids[i];
+            let n = tree.node(c);
+            let color = tile_color(&t, i);
+            let selected = self.selected == Some(c);
+            let label = format!("{}{}", n.name, if n.is_dir() { "/" } else { "" });
+            let size_line = format!("{}  {:.0}%", bytes(n.alloc), n.alloc as f64 / total * 100.0);
+            let nested = n.is_dir() && pw >= 120.0 && ph >= 80.0 && n.children.len() > 1;
+
+            let inner: Div = if nested {
+                // Header strip with the folder's name, then its children.
+                let body_w = pw - 4.0;
+                let body_h = ph - 22.0;
+                let mut body = div()
+                    .flex_1()
+                    .relative()
+                    .bg(shade(color, 0.45))
+                    .overflow_hidden();
+                let sub: Vec<NodeId> = n
+                    .children
+                    .iter()
+                    .copied()
+                    .filter(|k| tree.node(*k).alloc as f64 >= n.alloc as f64 * 0.01)
+                    .take(40)
+                    .collect();
+                let mut sub_vals: Vec<f64> =
+                    sub.iter().map(|k| tree.node(*k).alloc as f64).collect();
+                let shown: u64 = sub.iter().map(|k| tree.node(*k).alloc).sum();
+                let sub_rest = n.alloc.saturating_sub(shown);
+                if sub_rest > 0 {
+                    sub_vals.push(sub_rest as f64);
+                }
+                let sub_aspect = (body_w / body_h.max(1.0)).clamp(0.25, 5.0) as f64;
+                let sub_rects = squarify(&sub_vals, Rect::new(0.0, 0.0, sub_aspect, 1.0));
+                for (j, sr) in sub_rects.iter().enumerate().take(sub.len()) {
+                    let k = sub[j];
+                    let kn = tree.node(k);
+                    let iw = (sr.w / sub_aspect) as f32 * body_w;
+                    let ih = sr.h as f32 * body_h;
+                    let parent = c;
+                    body = body.child(
+                        div()
+                            .id(("tmi", i * 1000 + j))
+                            .absolute()
+                            .left(relative((sr.x / sub_aspect) as f32))
+                            .top(relative(sr.y as f32))
+                            .w(relative((sr.w / sub_aspect) as f32))
+                            .h(relative(sr.h as f32))
+                            .p(px(1.))
+                            .cursor_pointer()
+                            .child(
+                                div()
+                                    .size_full()
+                                    .bg(shade(color, if j % 2 == 0 { 0.92 } else { 0.78 }))
+                                    .when(self.selected == Some(k), |d| {
+                                        d.border_2().border_color(t.ink)
+                                    })
+                                    .overflow_hidden()
+                                    .px_1()
+                                    .text_color(t.on_color)
+                                    .when(iw > 54.0 && ih > 16.0, |d| {
+                                        d.child(
+                                            div().whitespace_nowrap().child(kn.name.to_string()),
+                                        )
+                                    })
+                                    .when(iw > 54.0 && ih > 32.0, |d| {
+                                        d.child(div().whitespace_nowrap().child(bytes(kn.alloc)))
+                                    }),
+                            )
+                            .on_hover(cx.listener(move |v, on: &bool, _, cx| {
+                                if *on {
+                                    v.hovered = Some(k);
+                                } else if v.hovered == Some(k) {
+                                    v.hovered = Some(parent);
+                                }
+                                cx.notify();
+                            }))
+                            .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
+                                cx.stop_propagation();
+                                v.open_or_select(k);
+                                cx.notify();
+                            })),
+                    );
+                }
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .bg(color)
+                    .border_1()
+                    .border_color(t.border)
+                    .when(selected, |d| d.border_2().border_color(t.ink))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .h(px(20.))
+                            .px_1()
+                            .gap_2()
+                            .items_center()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_color(t.on_color)
+                            .child(label)
+                            .child(size_line),
                     )
-                    .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
-                        let is_dir = v.analysis.as_ref().is_some_and(|a| a.tree.node(c).is_dir());
-                        if is_dir {
-                            v.dir = c;
-                            v.selected = None;
-                        } else {
-                            v.selected = Some(c);
+                    .child(body)
+            } else {
+                let fill: gpui::Fill = if n.is_dir() {
+                    color.into()
+                } else {
+                    pattern_slash(color, 2.0, 4.0).into()
+                };
+                div()
+                    .size_full()
+                    .bg(fill)
+                    .border_1()
+                    .border_color(t.border)
+                    .when(selected, |d| d.border_2().border_color(t.ink))
+                    .overflow_hidden()
+                    .px_1()
+                    .text_color(t.on_color)
+                    .when(pw > 46.0 && ph > 16.0, |d| {
+                        d.child(div().whitespace_nowrap().child(label))
+                    })
+                    .when(pw > 46.0 && ph > 32.0, |d| {
+                        d.child(div().whitespace_nowrap().child(size_line))
+                    })
+            };
+
+            map = map.child(
+                place(div().id(("tm", i)))
+                    .cursor_pointer()
+                    .child(inner)
+                    .on_hover(cx.listener(move |v, on: &bool, _, cx| {
+                        if *on {
+                            v.hovered = Some(c);
+                        } else if v.hovered == Some(c) {
+                            v.hovered = None;
                         }
+                        cx.notify();
+                    }))
+                    .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
+                        v.open_or_select(c);
                         cx.notify();
                     })),
             );
@@ -1663,7 +1906,48 @@ impl DisketteView {
         if kids.is_empty() {
             map = map.child(div().p_3().child(dim(&t, "Nothing large here.")));
         }
+        // What the pointer is over, for tiles too small to label.
+        if let Some(h) = self.hovered.filter(|h| tree.is_attached(*h)) {
+            let hn = tree.node(h);
+            map = map.child(
+                div()
+                    .absolute()
+                    .left(px(6.))
+                    .bottom(px(6.))
+                    .max_w(relative(0.95))
+                    .px_2()
+                    .py_1()
+                    .bg(t.panel)
+                    .border_1()
+                    .border_color(t.border)
+                    .text_color(t.ink)
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .child(format!(
+                        "{}{}   {}   {:.1}%",
+                        short_path(&tree.display_path(h), &self.home_shown()),
+                        if hn.is_dir() { "/" } else { "" },
+                        bytes(hn.alloc),
+                        hn.alloc as f64 / total * 100.0
+                    )),
+            );
+        }
         map.into_any_element()
+    }
+
+    /// Opens a folder, or selects a file.
+    fn open_or_select(&mut self, id: NodeId) {
+        let is_dir = self
+            .analysis
+            .as_ref()
+            .is_some_and(|a| a.tree.node(id).is_dir());
+        if is_dir {
+            self.dir = id;
+            self.selected = None;
+            self.hovered = None;
+        } else {
+            self.selected = Some(id);
+        }
     }
 
     // ------------------------------------------------------------ cleanup
@@ -1918,6 +2202,38 @@ impl DisketteView {
                         ),
                     )
             }
+            Sheet::ConfirmEmptyTrash { bytes: b } => div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(heading(&t, "EMPTY THE TRASH?"))
+                .child(text(
+                    &t,
+                    format!(
+                        "Permanently deletes {} in the Trash, including hidden items Finder doesn't show (names starting with a dot, like .ollama).",
+                        bytes(*b)
+                    ),
+                ))
+                .child(text(&t, "This can't be undone.").text_color(t.danger))
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(div().flex_1())
+                        .child(close("CANCEL"))
+                        .child(
+                            button("sheet-empty", "EMPTY TRASH", t, true).on_click(cx.listener(
+                                |v, _: &ClickEvent, _, cx| {
+                                    v.run_steps(
+                                        "Emptying the Trash".into(),
+                                        vec![("Empty the Trash".into(), ActionSpec::EmptyTrash)],
+                                        Vec::new(),
+                                        cx,
+                                    );
+                                },
+                            )),
+                        ),
+                ),
             Sheet::Working { title, job, .. } => {
                 let current = job.current.lock().unwrap().clone();
                 div()
@@ -1974,6 +2290,14 @@ impl DisketteView {
                                         cx.open_with_system(&trash_dir)
                                     },
                                 ))
+                                .child(
+                                    button("sheet-empty-trash", "EMPTY TRASH", t, false).on_click(
+                                        cx.listener(|v, _: &ClickEvent, _, cx| {
+                                            v.ask_empty_trash();
+                                            cx.notify();
+                                        }),
+                                    ),
+                                )
                             })
                             .child(close("DONE")),
                     )
@@ -1993,6 +2317,45 @@ impl DisketteView {
                 .child(panel(&t).w(px(620.)).p_4().child(body))
                 .into_any_element(),
         )
+    }
+}
+
+/// The children of a folder that get their own treemap tile (largest first,
+/// at least 0.4% of the folder each, at most 60), plus the bytes and count of
+/// the rest.
+fn treemap_kids(tree: &diskette_core::Tree, dir: NodeId) -> (Vec<NodeId>, u64, usize) {
+    let node = tree.node(dir);
+    let total = node.alloc.max(1) as f64;
+    let mut shown = Vec::new();
+    let mut rest = node.own_alloc;
+    let mut rest_n = node.own_files as usize;
+    for &c in &node.children {
+        let a = tree.node(c).alloc;
+        if a == 0 {
+            continue;
+        }
+        if shown.len() < 60 && (shown.is_empty() || a as f64 / total >= 0.004) {
+            shown.push(c);
+        } else {
+            rest += a;
+            rest_n += 1;
+        }
+    }
+    (shown, rest, rest_n)
+}
+
+/// Palette colour for the i-th treemap tile (and its list swatch).
+fn tile_color(t: &Theme, i: usize) -> Rgba {
+    t.owners[i % 5]
+}
+
+/// The same hue, darker (f < 1).
+fn shade(c: Rgba, f: f32) -> Rgba {
+    Rgba {
+        r: c.r * f,
+        g: c.g * f,
+        b: c.b * f,
+        a: c.a,
     }
 }
 
@@ -2041,12 +2404,14 @@ fn logo(t: &Theme) -> Div {
 }
 
 impl Render for DisketteView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let vs = window.viewport_size();
+        let viewport = (f32::from(vs.width), f32::from(vs.height));
         let t = self.theme;
         let body = match self.screen {
             Screen::Overview => self.overview(cx),
             Screen::Owners => self.owners_screen(cx),
-            Screen::Explorer => self.explorer(cx),
+            Screen::Explorer => self.explorer(viewport, cx),
             Screen::Cleanup => self.cleanup(cx),
         };
         let sheet = self.sheet_view(cx);
