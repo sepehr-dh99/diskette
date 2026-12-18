@@ -118,18 +118,21 @@ impl RunningScan {
     }
 }
 
+/// What a cleanup did, for the report sheet.
+pub struct CleanupReport {
+    pub headline: String,
+    pub lines: Vec<String>,
+    pub had_problems: bool,
+}
+
 /// Runs cleanup steps one after another on a background thread.
 pub struct ActionJob {
     pub current: Arc<Mutex<String>>,
-    pub done: Arc<Mutex<Option<Vec<String>>>>,
+    pub done: Arc<Mutex<Option<CleanupReport>>>,
 }
 
 impl ActionJob {
-    pub fn start(
-        steps: Vec<(String, ActionSpec)>,
-        service: Arc<DeleteService>,
-        home: PathBuf,
-    ) -> ActionJob {
+    pub fn start(steps: Vec<(String, ActionSpec)>, service: Arc<DeleteService>) -> ActionJob {
         let current = Arc::new(Mutex::new(String::new()));
         let done = Arc::new(Mutex::new(None));
         let (cur, out) = (current.clone(), done.clone());
@@ -139,29 +142,59 @@ impl ActionJob {
                 let volume_root = default_disk_root();
                 let before = volume_info(&volume_root).map(|v| v.available);
                 let mut lines = Vec::new();
+                let mut moved = 0u64;
+                let mut moved_items = 0usize;
+                let mut gone = 0usize;
+                let mut commands_ok = 0usize;
+                let mut problems = 0usize;
                 for (title, spec) in steps {
                     *cur.lock().unwrap() = title.clone();
                     match spec {
                         ActionSpec::Trash(paths) => {
-                            let outcomes = service.trash_all(&paths);
-                            let freed: u64 = outcomes.iter().filter_map(|o| o.result.as_ref().ok()).sum();
-                            let failed: Vec<String> =
-                                outcomes.into_iter().filter_map(|o| o.result.err()).collect();
+                            let mut step_bytes = 0u64;
+                            let mut failed = Vec::new();
+                            for o in service.trash_all(&paths) {
+                                match o.result {
+                                    Ok(b) => {
+                                        step_bytes += b;
+                                        moved_items += 1;
+                                    }
+                                    Err(_) if o.already_gone => gone += 1,
+                                    Err(e) => failed.push(e),
+                                }
+                            }
+                            moved += step_bytes;
                             if failed.is_empty() {
-                                lines.push(format!("OK    {title}: {} moved to Trash", bytes(freed)));
+                                if step_bytes > 0 {
+                                    lines.push(format!("OK    {title}  ({})", bytes(step_bytes)));
+                                }
                             } else {
-                                lines.push(format!("PART  {title}: {} moved, {} refused", bytes(freed), failed.len()));
-                                for f in failed.iter().take(5) {
+                                problems += 1;
+                                lines.push(format!("FAIL  {title}: {} not moved", failed.len()));
+                                for f in failed.iter().take(3) {
                                     lines.push(format!("        {f}"));
                                 }
                             }
                         }
                         ActionSpec::Command { program, args } => {
-                            let o = service.run_command(&program, &args, Duration::from_secs(20 * 60));
-                            let status = if o.ok { "OK  " } else if o.timed_out { "TIME" } else { "FAIL" };
-                            lines.push(format!("{status}  {title}"));
-                            if !o.ok {
-                                for l in o.output_tail.lines().rev().take(3).collect::<Vec<_>>().into_iter().rev() {
+                            let o =
+                                service.run_command(&program, &args, Duration::from_secs(20 * 60));
+                            if o.ok {
+                                commands_ok += 1;
+                                lines.push(format!("OK    {title}"));
+                            } else {
+                                problems += 1;
+                                let why = if o.timed_out { "timed out" } else { "failed" };
+                                lines.push(format!("FAIL  {title}: {why}"));
+                                for l in o
+                                    .output_tail
+                                    .lines()
+                                    .rev()
+                                    .take(3)
+                                    .collect::<Vec<_>>()
+                                    .into_iter()
+                                    .rev()
+                                {
                                     lines.push(format!("        {l}"));
                                 }
                             }
@@ -169,17 +202,34 @@ impl ActionJob {
                         ActionSpec::Reveal(_) => {}
                     }
                 }
-                if let (Some(b), Some(a)) = (before, volume_info(&volume_root).map(|v| v.available)) {
-                    lines.push(String::new());
+                let mut headline = format!(
+                    "Moved {} to the Trash ({} items)",
+                    bytes(moved),
+                    diskette_core::format::count(moved_items as u64)
+                );
+                if commands_ok > 0 {
+                    headline.push_str(&format!(" and ran {commands_ok} cleanup command(s)"));
+                }
+                headline.push('.');
+                if gone > 0 {
                     lines.push(format!(
-                        "Free space: {} -> {} ({} freed). Items in the Trash still use space until you empty it.",
-                        bytes(b),
-                        bytes(a),
-                        bytes(a.saturating_sub(b))
+                        "{gone} items were already gone, so there was nothing to do for them."
                     ));
                 }
-                let _ = home;
-                *out.lock().unwrap() = Some(lines);
+                if let (Some(b), Some(a)) = (before, volume_info(&volume_root).map(|v| v.available))
+                {
+                    lines.push(format!(
+                        "Free space now {} (was {}). Empty the Trash to free the {} moved there.",
+                        bytes(a),
+                        bytes(b),
+                        bytes(moved)
+                    ));
+                }
+                *out.lock().unwrap() = Some(CleanupReport {
+                    headline,
+                    lines,
+                    had_problems: problems > 0,
+                });
             })
             .expect("spawn cleanup thread");
         ActionJob { current, done }

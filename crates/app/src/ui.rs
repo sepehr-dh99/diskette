@@ -63,11 +63,15 @@ enum Sheet {
     Working {
         title: String,
         job: ActionJob,
+        /// Suggestions being carried out; removed from the list when done.
+        picks: Vec<usize>,
     },
     Report {
         title: String,
+        headline: String,
         lines: Vec<String>,
-        offer_rescan: bool,
+        /// Offer to open the Trash (after something was moved there).
+        trash: bool,
     },
 }
 
@@ -266,7 +270,9 @@ impl DisketteView {
             Vec::new()
         };
         self.running = Some(RunningScan::start(scope, self.home.clone(), skip));
-        self.screen = Screen::Overview;
+        if self.analysis.is_none() {
+            self.screen = Screen::Overview;
+        }
         self.ensure_polling(cx);
         cx.notify();
     }
@@ -330,8 +336,8 @@ impl DisketteView {
             }
         }
         let report = match &self.sheet {
-            Some(Sheet::Working { title, job }) => match job.done.lock().unwrap().take() {
-                Some(lines) => Some((title.clone(), lines)),
+            Some(Sheet::Working { title, job, picks }) => match job.done.lock().unwrap().take() {
+                Some(r) => Some((title.clone(), r, picks.clone())),
                 None => {
                     busy = true;
                     None
@@ -339,12 +345,33 @@ impl DisketteView {
             },
             _ => None,
         };
-        if let Some((title, lines)) = report {
+        if let Some((title, r, mut picks)) = report {
+            // Done items leave the list so they can't be run twice.
+            if let Some(a) = self.analysis.as_mut() {
+                picks.sort_unstable();
+                picks.dedup();
+                for i in picks.into_iter().rev() {
+                    if i < a.suggestions.len() {
+                        a.suggestions.remove(i);
+                    }
+                }
+            }
+            self.checked.clear();
+            let title = if r.had_problems {
+                format!("{title}: SOME STEPS FAILED")
+            } else {
+                title
+            };
             self.sheet = Some(Sheet::Report {
                 title,
-                lines,
-                offer_rescan: true,
+                headline: r.headline,
+                lines: r.lines,
+                trash: true,
             });
+            // The numbers on screen are out of date now: rescan behind the report.
+            let scope = self.scope;
+            self.start_scan(scope, cx);
+            busy = true;
         }
         busy
     }
@@ -372,10 +399,11 @@ impl DisketteView {
         &mut self,
         title: String,
         steps: Vec<(String, ActionSpec)>,
+        picks: Vec<usize>,
         cx: &mut Context<Self>,
     ) {
-        let job = ActionJob::start(steps, self.delete.clone(), self.home.clone());
-        self.sheet = Some(Sheet::Working { title, job });
+        let job = ActionJob::start(steps, self.delete.clone());
+        self.sheet = Some(Sheet::Working { title, job, picks });
         self.ensure_polling(cx);
         cx.notify();
     }
@@ -408,8 +436,9 @@ impl DisketteView {
             Err(why) => {
                 self.sheet = Some(Sheet::Report {
                     title: "Can't move this to the Trash".into(),
-                    lines: vec![format!("{shown} {why}.")],
-                    offer_rescan: false,
+                    headline: format!("{shown} {why}."),
+                    lines: Vec::new(),
+                    trash: false,
                 })
             }
         }
@@ -774,10 +803,17 @@ impl DisketteView {
                     ));
                 }
                 if a.stats.locked_count > 0 {
-                    lines.push(format!(
-                        "{} folders were locked and could not be measured.",
-                        count(a.stats.locked_count)
-                    ));
+                    lines.push(if self.full_disk_access == Some(false) {
+                        format!(
+                            "{} protected folders were not read (no Full Disk Access).",
+                            count(a.stats.locked_count)
+                        )
+                    } else {
+                        format!(
+                            "{} system folders are closed to every app by macOS (System Integrity Protection).",
+                            count(a.stats.locked_count)
+                        )
+                    });
                 }
                 col = col.child(notice(&t, "WHERE IS THE REST?", lines));
             }
@@ -795,7 +831,7 @@ impl DisketteView {
             );
         }
 
-        if a.stats.locked_count > 0 {
+        if a.stats.locked_count > 0 && self.full_disk_access == Some(false) {
             col = col.child(
                 panel(&t)
                     .flex()
@@ -1823,6 +1859,7 @@ impl DisketteView {
                                     v.run_steps(
                                         format!("Moving {label} to the Trash"),
                                         steps.clone(),
+                                        Vec::new(),
                                         cx,
                                     );
                                 }),
@@ -1831,6 +1868,7 @@ impl DisketteView {
             }
             Sheet::ConfirmCleanup { picks, bytes: b } => {
                 let a = self.analysis.as_ref()?;
+                let run_picks = picks.clone();
                 let steps: Vec<(String, ActionSpec)> = picks
                     .iter()
                     .map(|i| {
@@ -1875,12 +1913,12 @@ impl DisketteView {
                     .child(
                         div().flex().gap_2().child(div().flex_1()).child(close("CANCEL")).child(
                             button("sheet-ok", "CLEAN UP", t, true).on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
-                                v.run_steps("Cleaning up".into(), steps.clone(), cx);
+                                v.run_steps("Cleaning up".into(), steps.clone(), run_picks.clone(), cx);
                             })),
                         ),
                     )
             }
-            Sheet::Working { title, job } => {
+            Sheet::Working { title, job, .. } => {
                 let current = job.current.lock().unwrap().clone();
                 div()
                     .flex()
@@ -1892,35 +1930,52 @@ impl DisketteView {
             }
             Sheet::Report {
                 title,
+                headline,
                 lines,
-                offer_rescan,
+                trash,
             } => {
-                let mut l = div().flex().flex_col().gap_1();
+                let mut l = div()
+                    .id("report-lines")
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .max_h(px(340.))
+                    .overflow_y_scroll();
                 for line in lines {
-                    l = l.child(text(&t, line.clone()));
+                    let color = if line.starts_with("FAIL") {
+                        t.danger
+                    } else {
+                        t.dim
+                    };
+                    l = l.child(div().text_color(color).child(line.clone()));
                 }
-                let offer = *offer_rescan;
+                let trash_dir = self.home.join(".Trash");
                 div()
                     .flex()
                     .flex_col()
                     .gap_3()
-                    .child(heading(&t, title.clone()))
-                    .child(l)
+                    .child(heading(&t, title.to_uppercase()))
+                    .child(text(&t, headline.clone()))
+                    .when(!lines.is_empty(), |d| d.child(l))
+                    .when(*trash && self.running.is_some(), |d| {
+                        d.child(dim(
+                            &t,
+                            "Rescanning in the background so the numbers stay true.",
+                        ))
+                    })
                     .child(
                         div()
                             .flex()
                             .gap_2()
                             .child(div().flex_1())
-                            .child(close("DONE"))
-                            .when(offer, |d| {
-                                d.child(button("sheet-rescan", "RESCAN", t, true).on_click(
-                                    cx.listener(|v, _: &ClickEvent, _, cx| {
-                                        v.sheet = None;
-                                        let scope = v.scope;
-                                        v.start_scan(scope, cx);
-                                    }),
+                            .when(*trash, |d| {
+                                d.child(button("sheet-trash", "OPEN TRASH", t, false).on_click(
+                                    move |_: &ClickEvent, _, cx: &mut App| {
+                                        cx.open_with_system(&trash_dir)
+                                    },
                                 ))
-                            }),
+                            })
+                            .child(close("DONE")),
                     )
             }
         };

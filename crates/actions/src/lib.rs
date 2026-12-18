@@ -43,6 +43,8 @@ impl std::fmt::Display for Refusal {
 pub struct Outcome {
     pub path: PathBuf,
     pub result: Result<u64, String>,
+    /// The path did not exist any more (e.g. removed by an earlier cleanup).
+    pub already_gone: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -202,7 +204,12 @@ impl DeleteService {
         paths
             .iter()
             .map(|p| {
+                let mut already_gone = false;
                 let result = match self.check(p) {
+                    Err(Refusal::NotFound) => {
+                        already_gone = true;
+                        Err(format!("{}: already gone", display_path(p)))
+                    }
                     Err(r) => Err(format!("{}: {r}", display_path(p))),
                     Ok(real) => {
                         let bytes = allocated_bytes(&real);
@@ -221,6 +228,7 @@ impl DeleteService {
                 Outcome {
                     path: p.clone(),
                     result,
+                    already_gone,
                 }
             })
             .collect()
@@ -455,6 +463,9 @@ mod tests {
                 .contains("symbolic link")
         );
         assert!(out[2].result.as_ref().unwrap_err().contains("protected"));
+        // running the same cleanup again finds the folder already gone
+        let again = s.trash_all(std::slice::from_ref(&cache));
+        assert!(again[0].already_gone && again[0].result.is_err());
         let logged = std::fs::read_to_string(&log).unwrap();
         assert_eq!(logged.lines().count(), 1);
         assert!(logged.contains("\ttrash\t") && logged.contains("Library/Caches/app"));
