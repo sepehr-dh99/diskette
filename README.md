@@ -58,11 +58,14 @@ cargo test --workspace --exclude diskette-app
 
 ## Releasing
 
-Bump `version` in `Cargo.toml`, add notes in `docs/releases/vX.Y.Z.md`, then push a matching tag:
+Bump `version` in `Cargo.toml` and add notes in `docs/releases/vX.Y.Z.md`, then either push a
+matching tag:
 
 ```sh
 git tag v0.2.0 && git push origin v0.2.0
 ```
+
+or open **Actions > Release > Run workflow** on GitHub, which tags the commit itself.
 
 The Release workflow tests, builds and checks the app on macOS, then publishes the zip and its
 SHA-256 checksum. CI runs the same checks on every push to `main`.

@@ -1,17 +1,20 @@
 name: Release
 
-# Push a tag like v0.1.0 (matching the version in Cargo.toml) to build,
-# check and publish a GitHub release with the zipped app attached.
+# Push a tag like v0.1.0 (matching the version in Cargo.toml), or press
+# "Run workflow" in the Actions tab to release the version in Cargo.toml from
+# the chosen branch. Either way the app is built, checked and published as a
+# GitHub release with the zip attached.
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
   release:
-    name: Build and publish ${{ github.ref_name }}
+    name: Build and publish
     runs-on: macos-latest
     timeout-minutes: 40
     env:
@@ -19,13 +22,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Tag matches Cargo.toml version
+      - name: Release tag from Cargo.toml version
         run: |
           version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
-          if [[ "v$version" != "$GITHUB_REF_NAME" ]]; then
+          if [[ "$GITHUB_REF_TYPE" == "tag" && "v$version" != "$GITHUB_REF_NAME" ]]; then
             echo "Tag $GITHUB_REF_NAME does not match Cargo.toml version $version" >&2
             exit 1
           fi
+          echo "TAG=v$version" >> "$GITHUB_ENV"
 
       - name: Rust toolchain
         run: |
@@ -57,11 +61,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          notes="docs/releases/$GITHUB_REF_NAME.md"
+          notes="docs/releases/$TAG.md"
           if [[ -f "$notes" ]]; then
             args=(--notes-file "$notes")
           else
             args=(--generate-notes)
           fi
-          gh release create "$GITHUB_REF_NAME" dist/Diskette-*.zip dist/SHA256SUMS.txt \
-            --title "Diskette ${GITHUB_REF_NAME#v}" "${args[@]}"
+          # Creates the tag at this commit when it doesn't exist yet.
+          gh release create "$TAG" dist/Diskette-*.zip dist/SHA256SUMS.txt \
+            --target "$GITHUB_SHA" --title "Diskette ${TAG#v}" "${args[@]}"
